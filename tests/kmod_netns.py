@@ -1406,8 +1406,8 @@ table inet eif_input_test {
         check(rc == 0, err)
         time.sleep(1.1)
 
-        # Back-to-back 8-probe burst (<1s so earlier ports stay in TCP CLOSE): with 128 candidates
-        # and 8 warmed fast ports, probes #5..#8 step through candidates #5..#8 with zero fallbacks.
+        # Back-to-back 8-probe burst (<1s so earlier ports stay in TCP CLOSE): with
+        # 8 warmed fast ports, probes #5..#8 step through candidates #5..#8 with zero fallbacks.
         st_pre_burst = read_stats()
         burst_probes = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
                         for _ in range(8)]
@@ -1471,6 +1471,22 @@ table inet eif_input_test {
         udp_fast_ports = {x["port"] for x in udp_eval if x["port"] in range(7020, 7028)}
         check(len(udp_fast_ports) >= 2,
               f"expected top-tier rotation across >=2 fast UDP ports, got {udp_fast_ports}")
+
+        # The list of learned ports grows on demand, up to 512 per destination. Each
+        # burst gets a port range of its own, so that all its flows learn new ports.
+        n_ports = 0
+        for idx in range(8):
+            rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape", "--ip", "192.0.2.1",
+                                 "--ports", f"{2000 + idx * 200}-{2199 + idx * 200}", "--ecmp")
+            check(rc == 0, err)
+            burst = lan_call({"op": "udp_burst", "n": 100, "host": "198.51.100.1",
+                              "port": 9210, "timeout": 2})
+            check(sum(x["ok"] for x in burst) >= 80, burst)
+            rows = json.loads(run_ctl("ns_router", "ecmp")[1])
+            before, n_ports = n_ports, next(r["port_count"] for r in rows
+                                            if r["proto"] == "udp" and r["dst_port"] == 9210)
+            check(min(before + 80, 512) <= n_ports <= 512, (idx, before, n_ports))
+        check(n_ports == 512, n_ports)
 
         # Low-RTT hysteresis de-admission: restrict policy to 3 ports (< MIN_PORTS=4)
         # so 9211 stays in 100% explore mode and deterministically decays from a 65ms

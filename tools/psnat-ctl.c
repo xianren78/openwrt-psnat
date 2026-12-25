@@ -21,6 +21,7 @@
 
 #define CTL_BUF_CAP 131072U
 #define DUMP_RETRIES 5
+#define ECMP_DUMP_RETRIES 2
 #define MAX_POLICY_ATTRS (PSNAT_ATTR_MAX + 1)
 
 struct nla_buf {
@@ -1147,6 +1148,20 @@ static int cmp_ecmp_record(const void *a, const void *b)
 	return 0;
 }
 
+static int cmp_ecmp_key(const void *a, const void *b)
+{
+	const struct ecmp_record *ra = a;
+	const struct ecmp_record *rb = b;
+
+	if (ra->dst_ip != rb->dst_ip)
+		return ra->dst_ip < rb->dst_ip ? -1 : 1;
+	if (ra->public_ip != rb->public_ip)
+		return ra->public_ip < rb->public_ip ? -1 : 1;
+	if (ra->dst_port != rb->dst_port)
+		return ra->dst_port < rb->dst_port ? -1 : 1;
+	return (int)ra->proto - (int)rb->proto;
+}
+
 static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json, uint32_t limit)
 {
 	struct ecmp_list list = { 0 };
@@ -1157,13 +1172,29 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json, uint32_t l
 				 PSNAT_GENL_VERSION, NULL, 0,
 				 on_dump_ecmp, &list, &nl_err) == 0)
 			break;
-		if (nl_err == EAGAIN && attempt + 1 < DUMP_RETRIES) {
+		if (nl_err == EAGAIN && attempt + 1 < ECMP_DUMP_RETRIES) {
 			free(list.items);
 			memset(&list, 0, sizeof(list));
 			continue;
 		}
+		if (nl_err == EAGAIN) {
+			/* A large table hardly ever stands still. These are only
+			 * statistics, so take the last list without its repetitions.
+			 */
+			size_t kept = 0;
+
+			fprintf(stderr, "WARNING: ECMP table kept changing during dump, "
+				"some destinations may be missing\n");
+			if (list.count)
+				qsort(list.items, list.count, sizeof(*list.items), cmp_ecmp_key);
+			for (size_t i = 0; i < list.count; i++) {
+				if (!kept || cmp_ecmp_key(&list.items[kept - 1], &list.items[i]))
+					list.items[kept++] = list.items[i];
+			}
+			list.count = kept;
+			break;
+		}
 		fprintf(stderr, "ERROR: DUMP_ECMP failed: %s\n",
-			nl_err == EAGAIN ? "ECMP table kept changing during dump" :
 			nl_err ? strerror(nl_err) : "netlink error");
 		free(list.items);
 		return 1;

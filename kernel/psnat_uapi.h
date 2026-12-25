@@ -77,7 +77,7 @@ enum psnat_attr {
 	PSNAT_ATTR_STAT_EIM_MISSES,	/* UDP flows without a reusable EIM port */
 	PSNAT_ATTR_STAT_EIM_CONFLICTS,	/* cached EIM port busy for this 5-tuple */
 	PSNAT_ATTR_STAT_EIM_ACTIVE,	/* live entries in EIM table */
-	PSNAT_ATTR_STAT_EIM_EVICTIONS,	/* EIM slots evicted on bucket full */
+	PSNAT_ATTR_STAT_EIM_EVICTIONS,	/* EIM bindings replaced in a full table */
 	PSNAT_ATTR_STAT_ECMP_HITS,	/* flows mapped via preferred ECMP port */
 	PSNAT_ATTR_STAT_ECMP_EXPLORES,	/* tracked flows exploring random port */
 	PSNAT_ATTR_STAT_ECMP_FALLBACKS,	/* preferred ECMP ports busy/reserved */

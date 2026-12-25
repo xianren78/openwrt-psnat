@@ -37,7 +37,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 
 enum scenario {
 	CLEAN, CLEAN_EIM, CLEAN_ECMP, CLEAN_MASQ_GW, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
-	TRUNCATED, MALFORMED,
+	TRUNCATED, MALFORMED, ECMP_INTR_ALWAYS,
 };
 
 static enum scenario scenario;
@@ -77,6 +77,36 @@ static size_t put_msg(uint8_t *out, uint16_t type, uint16_t flags,
 	return NLMSG_ALIGN(h.nlmsg_len);
 }
 
+/* Three destinations, the last of them twice, in a dump that was interrupted. */
+static ssize_t put_ecmp_dump(uint8_t *out)
+{
+	static const uint16_t ports[] = { 443, 80, 8443, 8443 };
+	int32_t done_err = 0;
+	size_t n = 0;
+
+	for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+		uint8_t msg[256], proto = IPPROTO_TCP;
+		struct nla_buf ab = { .data = msg + GENL_HDRLEN, .cap = sizeof(msg) - GENL_HDRLEN };
+		struct genlmsghdr gh = { .cmd = PSNAT_CMD_DUMP_ECMP, .version = PSNAT_GENL_VERSION };
+		uint16_t best_port = 7000;
+		uint64_t hits = i;
+
+		memcpy(msg, &gh, sizeof(gh));
+		assert(nla_put(&ab, PSNAT_ATTR_ECMP_PROTO, &proto, sizeof(proto)) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_ECMP_DST_IP, htonl(0xc6336401)) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_ECMP_PUBLIC_IP, htonl(0xc0000201)) == 0);
+		assert(nla_put(&ab, PSNAT_ATTR_ECMP_DST_PORT, &ports[i], sizeof(ports[i])) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_ECMP_BASELINE_US, 90000) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_ECMP_BEST_US, 60000) == 0);
+		assert(nla_put(&ab, PSNAT_ATTR_ECMP_BEST_PORT, &best_port, sizeof(best_port)) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_ECMP_PORT_COUNT, 8) == 0);
+		assert(nla_put(&ab, PSNAT_ATTR_ECMP_HITS, &hits, sizeof(hits)) == 0);
+		n += put_msg(out + n, 0x20, NLM_F_MULTI | NLM_F_DUMP_INTR, msg, GENL_HDRLEN + ab.len);
+	}
+	n += put_msg(out + n, NLMSG_DONE, NLM_F_MULTI | NLM_F_DUMP_INTR, &done_err, sizeof(done_err));
+	return (ssize_t)n;
+}
+
 /* One whole dump per recv: a "wan" policy, then NLMSG_DONE. */
 static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 {
@@ -95,6 +125,8 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	/* With MSG_TRUNC the kernel reports the length of the whole datagram. */
 	if (scenario == TRUNCATED)
 		return (ssize_t)len + 1;
+	if (scenario == ECMP_INTR_ALWAYS)
+		return put_ecmp_dump(buf);
 	if (scenario == INTR_ALWAYS || (scenario == INTR_ONCE && sends == 1))
 		intr = NLM_F_DUMP_INTR;
 	if (scenario == DONE_EIO)
@@ -162,7 +194,8 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 	fflush(stdout);
 	dup2(fileno(out), STDOUT_FILENO);
 	dup2(devnull, STDERR_FILENO);
-	rc = cmd_get(&c, 0x20, true, NULL, NULL, false);
+	rc = s == ECMP_INTR_ALWAYS ? cmd_ecmp(&c, 0x20, true, 0) :
+	     cmd_get(&c, 0x20, true, NULL, NULL, false);
 	fflush(stdout);
 	dup2(saved_out, STDOUT_FILENO);
 	dup2(saved_err, STDERR_FILENO);
@@ -236,6 +269,15 @@ int main(void)
 
 	assert(run_get(INTR_ALWAYS, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == DUMP_RETRIES && printed == 0);
 	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
+
+	assert(run_get(ECMP_INTR_ALWAYS, &printed, NULL, NULL, NULL, NULL, buf, sizeof(buf)) == 0 &&
+	       sends == ECMP_DUMP_RETRIES);
+	assert(strstr(buf, "\"dst_port\":443") && strstr(buf, "\"dst_port\":80") &&
+	       strstr(buf, "\"dst_port\":8443"));
+	for (const char *p = buf; (p = strstr(p, "\"dst_port\":")); p++)
+		printed++;
+	assert(printed == 3);
+	puts("PASS: an ECMP table that keeps changing is listed without repetitions");
 
 	assert(run_get(TRUNCATED, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && recvs == 1 &&
 	       printed == 0);

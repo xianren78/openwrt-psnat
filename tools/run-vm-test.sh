@@ -21,7 +21,7 @@ cp "$REPO_DIR/Makefile" "$STAGE/"
 cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/psnat_probe.c" \
    "$REPO_DIR/kernel/psnat.c" "$REPO_DIR/kernel/psnat_uapi.h" \
    "$REPO_DIR/kernel/selector.h" "$STAGE/kernel/"
-cp "$REPO_DIR/tests/kmod_netns.py" "$STAGE/tests/"
+cp "$REPO_DIR/tests/kmod_netns.py" "$REPO_DIR/tests/eim_lifetime_netns.py" "$STAGE/tests/"
 mkdir -p "$STAGE/openwrt/psnat/files"
 cp "$REPO_DIR/openwrt/psnat/files/psnat-eif.nft" \
    "$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft" "$STAGE/openwrt/psnat/files/"
@@ -58,10 +58,18 @@ insmod build/probe/psnat.ko
 lsmod | grep -w psnat
 
 export PYTHONDONTWRITEBYTECODE=1
+# Mostly waits for a two-minute timer, so it runs next to the other suites.
+python3 tests/eim_lifetime_netns.py >/tmp/eim-lifetime.log 2>&1 &
+lifetime_pid=$!
 echo "=== RUN 1: kmod_netns (Python CTL) ==="
 python3 tests/kmod_netns.py
 echo "=== RUN 2: kmod_netns (C psnat-ctl, netns exit/reinit) ==="
 PSNAT_CTL="./build/psnat-ctl" python3 tests/kmod_netns.py
+echo "=== EIM binding lifetime (started before run 1) ==="
+lifetime_rc=0
+wait "$lifetime_pid" || lifetime_rc=$?
+cat /tmp/eim-lifetime.log
+[ "$lifetime_rc" -eq 0 ] || exit "$lifetime_rc"
 if [ -d jp-ipoe ]; then
 	echo "=== RUN 3: jp-ipoe nft <-> kmod backend switch ==="
 	python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/psnat-ctl

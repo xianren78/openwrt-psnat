@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Read-only JSON status snapshot for luci-app-psnat.
 # Bounds ECMP rows (--limit 200) so output always stays well under rpcd's
-# 256 KiB file.exec buffer even at full 2,048-destination ECMP occupancy.
+# 256 KiB file.exec buffer however many ECMP destinations there are.
 
 if ! command -v psnat-ctl >/dev/null 2>&1; then
 	printf '{"available":false,"error":"psnat-ctl not installed","stats":null,"policies_ok":false,"policies":[],"ecmp_ok":false,"ecmp":[]}\n'

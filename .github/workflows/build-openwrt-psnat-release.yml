@@ -1,0 +1,288 @@
+name: Build PSNAT for OpenWrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_24:
+        description: OpenWrt 24.10 release
+        required: true
+        default: '24.10.8'
+        type: string
+      release_25:
+        description: OpenWrt 25.12 release
+        required: true
+        default: '25.12.7'
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - 'tools/psnat-ctl.c'
+      - 'openwrt/**'
+      - '.github/workflows/build-openwrt-psnat.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.series }} / ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ['24.10', '25.12']
+        target: ['x86/64', 'armsr/armv8']
+    env:
+      OPENWRT_SERIES: ${{ matrix.series }}
+      OPENWRT_TARGET: ${{ matrix.target }}
+      RELEASE_24: ${{ inputs.release_24 || '24.10.8' }}
+      RELEASE_25: ${{ inputs.release_25 || '25.12.7' }}
+
+    steps:
+      - name: Checkout PSNAT
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib gettext git libncurses-dev libssl-dev python3 \
+            python3-setuptools rsync unzip wget zlib1g-dev zstd file patch \
+            libelf-dev ccache curl
+
+      - name: Download and verify official SDK
+        id: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$OPENWRT_SERIES" in
+            24.10) release="$RELEASE_24"; ext=ipk ;;
+            25.12) release="$RELEASE_25"; ext=apk ;;
+            *) exit 1 ;;
+          esac
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$release" == "$OPENWRT_SERIES".* ]]
+          target_id="${OPENWRT_TARGET//\//-}"
+          base="https://downloads.openwrt.org/releases/$release/targets/$OPENWRT_TARGET"
+          curl -fSL --retry 3 "$base/sha256sums" -o sha256sums
+          awk -v prefix="openwrt-sdk-$release-$target_id" '
+            { name=$2; sub(/^\*/, "", name); sub(/^\.\//, "", name) }
+            index(name, prefix "_") == 1 && name ~ /\.Linux-x86_64\.tar\.(zst|xz)$/ {
+              print $1 "  " name
+            }
+          ' sha256sums > sdk.sha256
+          [[ $(wc -l < sdk.sha256) -eq 1 ]] || { echo "Expected exactly one x86_64-host SDK for $base"; cat sdk.sha256; exit 1; }
+          sdk_file=$(awk '{print $2}' sdk.sha256)
+          curl -fSL --retry 3 "$base/$sdk_file" -o "$sdk_file"
+          sha256sum -c sdk.sha256
+          mkdir sdk
+          tar -xf "$sdk_file" -C sdk --strip-components=1
+          rm -f "$sdk_file"
+          {
+            echo "release=$release"
+            echo "target_id=$target_id"
+            echo "ext=$ext"
+            echo "filename=$sdk_file"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare PSNAT and feeds
+        working-directory: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the release-pinned feed revisions from the official SDK.
+          # Install only PSNAT/LuCI host dependencies, not every feed package.
+          ./scripts/feeds update base packages luci
+          ./scripts/feeds install lua luci-base csstidy luasrcdiet
+          test -f feeds/luci/luci.mk
+          # Keep the entire repository: Build/Prepare uses ../../kernel and ../../tools.
+          mkdir -p package/openwrt-psnat
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -xf - -C package/openwrt-psnat
+          rm -rf tmp
+
+      - name: Configure packages
+        working-directory: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          touch .config
+          sed -i -E '/^(# )?CONFIG_(ALL|ALL_KMODS|ALL_NONSHARED|LUCI_LANG_zh_Hans|PACKAGE_(kmod-psnat|psnat-ctl|psnat|luci-app-psnat|luci-i18n-psnat-zh-cn))(=| is not set)/d' .config
+          cat >> .config <<'CONFIG'
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          CONFIG_PACKAGE_kmod-psnat=y
+          CONFIG_PACKAGE_psnat-ctl=y
+          CONFIG_PACKAGE_psnat=y
+          CONFIG_PACKAGE_luci-app-psnat=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-psnat-zh-cn=y
+          CONFIG
+          make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/defconfig.log"
+          if grep -q 'error: recursive dependency detected' "$GITHUB_WORKSPACE/defconfig.log"; then
+            echo "::error::Kconfig recursive dependencies remain; inspect defconfig.log"
+            exit 1
+          fi
+          grep -E '^CONFIG_(LUCI_LANG_zh_Hans|PACKAGE_.*psnat)=' .config || true
+          for pkg in kmod-psnat psnat-ctl psnat luci-app-psnat luci-i18n-psnat-zh-cn; do
+            grep -Eq "^CONFIG_PACKAGE_${pkg}=(y|m)$" .config || {
+              echo "::error::Package $pkg was not selected by defconfig"
+              grep -A 10 -B 2 "config PACKAGE_${pkg}$" tmp/.config-package.in || true
+              exit 1
+            }
+          done
+          # Inspect the original SDK kernel configuration. Never change it in an SDK build.
+          mapfile -t kconfigs < <(find build_dir -type f -path '*/linux-[0-9]*/.config')
+          if ((${#kconfigs[@]})); then
+            for cfg in "${kconfigs[@]}"; do
+              echo "Kernel configuration: $cfg"
+              grep -E '^(CONFIG_(NF_NAT_MASQUERADE|NF_CONNTRACK_LABELS|NETFILTER_INGRESS|CGROUPS)=|# CONFIG_(NF_NAT_MASQUERADE|NF_CONNTRACK_LABELS|NETFILTER_INGRESS|CGROUPS) is not set)' "$cfg" || true
+            done
+          fi
+
+      - name: Compile PSNAT packages
+        working-directory: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" package/openwrt-psnat/openwrt/psnat/compile V=s
+          make -j"$(nproc)" package/openwrt-psnat/openwrt/luci-app-psnat/compile V=s
+
+      - name: Collect packages and build information
+        shell: bash
+        env:
+          RELEASE: ${{ steps.sdk.outputs.release }}
+          TARGET_ID: ${{ steps.sdk.outputs.target_id }}
+          PKG_EXT: ${{ steps.sdk.outputs.ext }}
+          SDK_FILENAME: ${{ steps.sdk.outputs.filename }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          for pkg in kmod-psnat psnat-ctl psnat luci-app-psnat luci-i18n-psnat-zh-cn; do
+            mapfile -t files < <(find sdk/bin -type f \( -name "${pkg}_*.${PKG_EXT}" -o -name "${pkg}-[0-9]*.${PKG_EXT}" \))
+            if ((${#files[@]} == 0)); then
+              echo "::error::No $PKG_EXT output found for $pkg"
+              exit 1
+            fi
+            for f in "${files[@]}"; do cp -v "$f" artifacts/; done
+          done
+          {
+            echo "OpenWrt: $RELEASE"
+            echo "Target: $OPENWRT_TARGET"
+            echo "SDK: $SDK_FILENAME"
+            echo "PSNAT source: $(git rev-parse HEAD)"
+            echo "SDK SHA256: $(cat sdk.sha256)"
+            echo "Kernel modules must match the exact target, release and kernel ABI."
+          } > artifacts/build-info.txt
+          (cd artifacts && sha256sum -- *."$PKG_EXT" > SHA256SUMS)
+          ls -lh artifacts
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: psnat-${{ steps.sdk.outputs.release }}-${{ steps.sdk.outputs.target_id }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload configuration diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-${{ matrix.series }}-${{ steps.sdk.outputs.target_id || strategy.job-index }}
+          path: |
+            defconfig.log
+            sdk/.config
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: Publish PSNAT Release
+    needs: build
+    if: ${{ success() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_24: ${{ inputs.release_24 || '24.10.8' }}
+      RELEASE_25: ${{ inputs.release_25 || '25.12.7' }}
+    steps:
+      - name: Checkout PSNAT
+        uses: actions/checkout@v5
+
+      - name: Download all four build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: psnat-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Install archive utility
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Prepare release assets
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^PKG_VERSION:=[[:space:]]*//p' openwrt/psnat/Makefile | tr -d '\r')
+          revision=$(sed -n 's/^PKG_RELEASE:=[[:space:]]*//p' openwrt/psnat/Makefile | tr -d '\r')
+          [[ "$version" =~ ^[0-9][0-9A-Za-z.+~-]*$ && "$revision" =~ ^[0-9]+$ ]]
+          pkg_version="${version}-r${revision}"
+          tag="v${pkg_version}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          mkdir -p release-assets
+          for release in "$RELEASE_24" "$RELEASE_25"; do
+            for target in x86-64 armsr-armv8; do
+              case "$target" in
+                x86-64) arch=x86_64 ;;
+                armsr-armv8) arch=aarch64_generic ;;
+              esac
+              dir="release-artifacts/psnat-${release}-${target}"
+              test -d "$dir"
+              (cd "$dir" && sha256sum -c SHA256SUMS)
+              # Keep the original package filenames and separate kernel ABIs.
+              archive="psnat-${pkg_version}-openwrt-${release}-${arch}.zip"
+              (cd "$dir" && zip -q -r "$GITHUB_WORKSPACE/release-assets/$archive" .)
+            done
+          done
+          (cd release-assets && sha256sum -- *.zip > SHA256SUMS)
+          {
+            echo "version=$pkg_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          cat > release-notes.md <<EOF
+          PSNAT $pkg_version
+
+          Source commit: $GITHUB_SHA
+          Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          | OpenWrt | Target | Format |
+          | --- | --- | --- |
+          | $RELEASE_24 | x86/64, armsr/armv8 | IPK |
+          | $RELEASE_25 | x86/64, armsr/armv8 | APK |
+
+          Each ZIP contains kmod-psnat, psnat-ctl, psnat, luci-app-psnat,
+          luci-i18n-psnat-zh-cn, build-info.txt and SHA256SUMS.
+
+          Kernel modules require the exact matching official OpenWrt release,
+          target and kernel ABI. Do not install these kmods on custom Linux 6.18
+          firmware unless the ABI matches. Custom firmware needs its own kmod.
+          EOF
+          ls -lh release-assets
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.assets.outputs.tag }}
+          PSNAT_VERSION: ${{ steps.assets.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release-assets/*.zip release-assets/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "PSNAT $PSNAT_VERSION - build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --notes-file release-notes.md \
+            --latest

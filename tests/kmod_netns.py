@@ -119,13 +119,15 @@ sockets.append(ecmp_udp)
 
 # Hysteresis UDP responder on 198.51.100.1:9211: replies slowly (65ms) only when
 # payload starts with "slow", and fast (2ms) otherwise, to verify transient
-# spike admission followed by automatic low-RTT de-admission (<25ms).
-ecmp_hyst = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ecmp_hyst.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
-ecmp_hyst.bind(("198.51.100.1", 9211))
-ecmp_hyst.setblocking(False)
-sel.register(ecmp_hyst, selectors.EVENT_READ, ("ecmp_hyst", None))
-sockets.append(ecmp_hyst)
+# spike admission followed by automatic low-RTT de-admission (<25ms). Port 53
+# stands for a resolver, which ECMP leaves out.
+for port in (9211, 53):
+    ecmp_hyst = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ecmp_hyst.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+    ecmp_hyst.bind(("198.51.100.1", port))
+    ecmp_hyst.setblocking(False)
+    sel.register(ecmp_hyst, selectors.EVENT_READ, ("ecmp_hyst", None))
+    sockets.append(ecmp_hyst)
 
 # Raw IPv6 socket (IPPROTO_IPIP = 4) to emit 4-in-6 encapsulated UDP replies
 # for verifying psnat_ecmp_ingress_hook's outer IPv6 + inner IPv4/UDP path.
@@ -1510,6 +1512,12 @@ table inet eif_input_test {
                 break
         check(read_stats()["ecmp_dsts_active"] == dsts_pre_hyst,
               f"low-RTT 9211 was not de-admitted after fast explores: {read_stats()}")
+
+        # The same slow answer from a resolver does not get it tracked.
+        dns = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 53, "payload": "slow"})
+        check(dns["ok"] and dns["ip"] == "192.0.2.1" and dns["rtt_ms"] >= 50.0, dns)
+        rows = json.loads(run_ctl("ns_router", "ecmp")[1])
+        check(rows and not any(r["dst_port"] == 53 for r in rows), rows)
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                              "--ip", "192.0.2.1", "--ports", "7000-7029", "--ecmp")
         check(rc == 0, err)

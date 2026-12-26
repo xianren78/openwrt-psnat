@@ -3080,6 +3080,16 @@ static u16 psnat_ecmp_claim_candidate(struct psnat_policy *pol,
 	return found;
 }
 
+/* Not for DNS over UDP. The first reply times the lookup of the resolver, not the
+ * path, so a near resolver would be tracked after a slow answer. Taking the same few
+ * ports again would also help to forge answers (RFC 5452).
+ */
+static bool psnat_ecmp_wants(u8 proto, __be16 remote_port)
+{
+	return proto == IPPROTO_TCP ||
+	       (proto == IPPROTO_UDP && remote_port != htons(53));
+}
+
 static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
@@ -3177,8 +3187,8 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	}
 
 	use_eim = (proto == IPPROTO_UDP && (pol->flags & PSNAT_POLICY_F_EIM_UDP));
-	use_ecmp = ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) &&
-		    (pol->flags & PSNAT_POLICY_F_ECMP));
+	use_ecmp = (pol->flags & PSNAT_POLICY_F_ECMP) &&
+		   psnat_ecmp_wants(proto, ct->tuplehash[IP_CT_DIR_REPLY].tuple.src.u.all);
 	if (use_ecmp) {
 		if (proto == IPPROTO_UDP) {
 			ecmp_sample = true;

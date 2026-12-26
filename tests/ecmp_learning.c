@@ -631,6 +631,16 @@ static void test_random_operations(void)
 	puts("PASS: ECMP eviction, expiry and failed allocations leak and corrupt nothing");
 }
 
+static void test_dns_is_left_out(void)
+{
+	for (u32 port = 0; port < 65536; port++) {
+		assert(psnat_ecmp_wants(IPPROTO_TCP, htons((u16)port)));
+		assert(psnat_ecmp_wants(IPPROTO_UDP, htons((u16)port)) == (port != 53));
+		assert(!psnat_ecmp_wants(IPPROTO_ICMP, htons((u16)port)));
+	}
+	puts("PASS: ECMP leaves out DNS over UDP and nothing else");
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -648,6 +658,7 @@ int main(void)
 	test_many_destinations();
 	test_flows_being_timed();
 	test_random_operations();
+	test_dns_is_left_out();
 	free(net.ecmp);
 	return 0;
 }
